@@ -1,0 +1,23 @@
+{
+    "feature_map" : {
+        "2001": "Pitch",
+        "2002": "Belt Surface",
+        "2003": "Minimum Width",
+        "2004": "Open Area (%)",
+        "2005": "Flight",
+        "2006": "Sidewall",
+        "2007": "Pin",
+        "2008": "Approved",
+        "2009": "Color",
+        "20010": "Cleanability",
+        "20011": "Min. Nosebar Diameter",
+        "20012": "Belt Thickness",
+        "20013": "Ball Material",
+        "20014": "Belt Surfac",
+        "20015": "Curve",
+        "20016": "Application",
+        "20017": "Collapse Factor",
+        "20018": "Contact Area (%)",
+        "20019": "Divider"
+    }
+}

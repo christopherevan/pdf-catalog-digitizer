@@ -1,0 +1,37 @@
+PySide6>=6.6
+PyMuPDF>=1.24
+opencv-python-headless>=4.8
+Pillow>=10.0
+pdfplumber>=0.11
+numpy>=1.24
+# Default OCR engine (light ONNX models, no system install needed).
+# Used for scanned pages AND to recover table cells whose embedded font
+# has no ToUnicode map (the "(cid:123)" gibberish problem).
+rapidocr-onnxruntime>=1.3
+# Dictionary word segmenter: repairs OCR text that lost its spaces
+# ("Standardbelt" -> "Standard belt"). Deterministic, offline, inserts
+# spaces only, so it can never alter a digit, unit or code.
+# wordfreq supplies the real word-frequency data that stops real words being
+# taken apart ("Acetal" -> "Ace tal"); both are required for the repair.
+wordninja>=2.0
+wordfreq>=3.0
+
+# --- GPU acceleration for RapidOCR (recommended, big speedup) -----------
+# Windows (any DirectX-12 GPU - NVIDIA/AMD/Intel):
+#   pip uninstall -y onnxruntime && pip install onnxruntime-directml
+# NVIDIA CUDA:
+#   pip uninstall -y onnxruntime && pip install onnxruntime-gpu
+# The app auto-detects the provider and falls back to CPU.
+
+# --- Optional stronger OCR engines --------------------------------------
+# PaddleOCR (preferred over RapidOCR when installed):
+#   pip install paddlepaddle paddleocr    (paddlepaddle-gpu for CUDA)
+# Tesseract (needs the Tesseract binary on PATH):
+#   pip install pytesseract
+
+# --- Optional local LLM (proofread + translate) -------------------------
+# Not a pip package: install Ollama (https://ollama.com), then:
+#   ollama pull qwen2.5:3b     (default; fits a 2 GB GPU)
+#   ollama pull qwen2.5:7b     (better translations, needs ~6 GB VRAM)
+# The app talks to it over http://localhost:11434 using only stdlib urllib.
+# Enable under File -> Settings -> Enable local LLM stage.
