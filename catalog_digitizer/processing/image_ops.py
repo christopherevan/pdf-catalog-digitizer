@@ -45,6 +45,64 @@ def trim_white(arr: np.ndarray, threshold: int = 247, padding: int = 8) -> np.nd
     return arr[y0:y1, x0:x1]
 
 
+def isolate_foreground(arr: np.ndarray, threshold: int = 247) -> np.ndarray:
+    """Whiten small detached corner logos and stray edge text inside a
+    rectangular `product_image` crop while preserving the main product subject.
+
+    Gives lasso-quality clean cutouts from auto-detected rectangles (e.g.
+    stripping a top-right supplier logo like 'MODUTECH' without touching the
+    diagonal product render). Safe no-op on full-bleed photos or multi-item
+    grids without a dominant subject.
+    """
+    h, w = arr.shape[:2]
+    if h < 40 or w < 40:
+        return arr
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    fg = (gray < threshold).astype(np.uint8) * 255
+    fg_frac = float((fg > 0).mean())
+    # Full-bleed or blank crop: nothing to isolate.
+    if fg_frac < 0.02 or fg_frac > 0.88:
+        return arr
+
+    # Gentle close bridges light specular highlights / thin internal gaps in
+    # the product without fusing a detached corner logo into the main subject.
+    k = max(3, min(15, int(round(min(h, w) * 0.012)) | 1))
+    closed = cv2.morphologyEx(
+        fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    num_labels, labels, stats, _centroids = cv2.connectedComponentsWithStats(closed)
+    if num_labels <= 2:
+        return arr
+
+    areas = [int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, num_labels)]
+    max_area = max(areas)
+    if max_area < 0.04 * h * w:
+        return arr
+
+    main_idx = 1 + areas.index(max_area)
+    # Keep the primary subject, plus any substantial secondary subject (>=22%
+    # of main area, e.g. a second product angle or large inset detail). Small
+    # detached islands (<22% of main area — supplier logos, corner letters,
+    # stray border rules or clipped table fragments) are whitened out.
+    keep_mask = np.zeros((h, w), dtype=np.uint8)
+    removed_any = False
+    for i in range(1, num_labels):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if i == main_idx or area >= 0.22 * max_area:
+            keep_mask[labels == i] = 255
+        else:
+            removed_any = True
+
+    if not removed_any:
+        return arr
+
+    # Slight dilation restores soft anti-aliased edge halos on kept components.
+    keep_mask = cv2.dilate(
+        keep_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    out = arr.copy()
+    out[keep_mask == 0] = 255
+    return out
+
+
 def finalize(arr: np.ndarray, max_size: int = 1200, square: bool = True) -> Image.Image:
     """Cap the longest side at max_size; optionally center onto a uniform
     white max_size x max_size canvas so every exported image has identical
@@ -67,11 +125,16 @@ def save_image(img: Image.Image, path: str, fmt: str = "png", quality: int = 92)
 
 
 def process_crop(doc, page_no: int, rect: list, polygon: list | None,
-                 settings: dict) -> Image.Image:
-    """Full image pipeline for one annotation: render -> mask -> trim -> resize."""
+                 settings: dict, role: str = "") -> Image.Image:
+    """Full image pipeline for one annotation:
+    render -> (lasso mask OR auto foreground isolation) -> trim -> resize."""
     arr = render_region(doc, page_no, rect, polygon, dpi=settings.get("crop_dpi", 300))
+    threshold = settings.get("trim_threshold", 247)
+    if (role == "product_image" and not polygon
+            and settings.get("auto_isolate_product", True)):
+        arr = isolate_foreground(arr, threshold=threshold)
     arr = trim_white(arr,
-                     threshold=settings.get("trim_threshold", 247),
+                     threshold=threshold,
                      padding=settings.get("trim_padding", 8))
     return finalize(arr,
                     max_size=settings.get("max_size", 1200),

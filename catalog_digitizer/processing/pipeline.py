@@ -251,7 +251,8 @@ def process_product(project, product, out_root: str, doc=None,
                     if progress:
                         progress(f"{product.display_title()}: cropping {role.label}")
                     img = image_ops.process_crop(doc, ann.page, ann.rect,
-                                                 ann.polygon or None, settings)
+                                                 ann.polygon or None, settings,
+                                                 role=ann.role)
                     folder = os.path.join(pdir, role.folder)
                     os.makedirs(folder, exist_ok=True)
                     fmt = settings.get("image_format", "png")
@@ -287,7 +288,7 @@ def process_product(project, product, out_root: str, doc=None,
                             result["extraction"] = tinfo
                             if tinfo.get("unreadable_cells"):
                                 hint = (" - install an OCR engine "
-                                        "(pip install rapidocr-onnxruntime)"
+                                        "(pip install rapidocr onnxruntime)"
                                         if tinfo.get("ocr_missing") else "")
                                 result["warning"] = (
                                     f"{tinfo['unreadable_cells']} cell(s) had an "

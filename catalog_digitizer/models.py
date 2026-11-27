@@ -24,6 +24,34 @@ STATUS_PROCESSED = "processed"    # pipeline has run, output on disk
 STATUS_COMPLETE = "complete"      # reviewed and signed off by the user
 STATUSES = [STATUS_PENDING, STATUS_ANNOTATED, STATUS_PROCESSED, STATUS_COMPLETE]
 
+DEFAULT_SKIP_PAGE_PATTERNS = [
+    "engineering information",
+    "technical guide",
+    "design guide",
+    "chemical resistance",
+    "conveyor design",
+    "installation",
+    "table of contents",
+]
+
+# Settings keys included when exporting/importing a reusable Supplier Profile.
+PROFILE_SETTINGS_KEYS = (
+    "crop_dpi",
+    "max_size",
+    "square_canvas",
+    "image_format",
+    "jpeg_quality",
+    "trim_threshold",
+    "trim_padding",
+    "auto_isolate_product",
+    "ocr_engine",
+    "extraction_mode",
+    "auto_spacing_fix",
+    "protected_words",
+    "skip_page_patterns",
+    "skip_table_patterns",
+)
+
 DEFAULT_SETTINGS = {
     "crop_dpi": 300,          # render resolution for image crops and OCR
     "max_size": 1200,         # output image max dimension (px)
@@ -32,6 +60,9 @@ DEFAULT_SETTINGS = {
     "jpeg_quality": 92,
     "trim_threshold": 247,    # gray value above which a pixel counts as white
     "trim_padding": 8,        # px of margin kept around the trimmed content
+    # Auto-remove small detached corner logos / stray text on rectangular
+    # product_image crops (skipped on manual lasso polygons & CAD drawings).
+    "auto_isolate_product": True,
     "ocr_engine": "auto",     # auto | text-only | paddleocr | rapidocr | tesseract
     # "ocr"    = read tables/text from rendered pixels (immune to broken
     #            fonts and text-layer artifacts; one OCR pass per region)
@@ -47,6 +78,13 @@ DEFAULT_SETTINGS = {
     # LLM stage. protected_words are brand/compound terms never to split.
     "auto_spacing_fix": True,
     "protected_words": [],
+    # ---- Auto-Detect / Supplier Profile rules ----
+    # Case-insensitive substrings in a page's Title that mark non-product
+    # reference chapters to skip during batch auto-detect.
+    "skip_page_patterns": list(DEFAULT_SKIP_PAGE_PATTERNS),
+    # Case-insensitive substrings in a table's text that mark irrelevant tables
+    # to ignore during auto-detect (e.g. "diameter of idling rollers").
+    "skip_table_patterns": [],
     # ---- optional local-LLM stage (Ollama) ----
     "llm_enabled": False,          # off unless the user turns it on
     "llm_host": "http://localhost:11434",
@@ -276,3 +314,64 @@ class Project:
     def default_export_dir(self) -> str:
         base, _ = os.path.splitext(self.pdf_path)
         return base + "_export"
+
+    # ---- supplier profile & review-by-exception helpers ----
+
+    def export_profile(self, path: str) -> None:
+        """Save reusable supplier settings (protected words, page/table skip
+        patterns, crop/OCR preferences) to a standalone JSON profile."""
+        data = {
+            "supplier": self.supplier,
+            "settings": {k: self.settings.get(k, DEFAULT_SETTINGS.get(k))
+                         for k in PROFILE_SETTINGS_KEYS},
+        }
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+
+    def import_profile(self, path: str) -> None:
+        """Apply a saved Supplier Profile JSON to this project."""
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if data.get("supplier"):
+            self.supplier = str(data["supplier"]).strip()
+        prof_settings = data.get("settings") or {}
+        for k in PROFILE_SETTINGS_KEYS:
+            if k in prof_settings:
+                self.settings[k] = prof_settings[k]
+
+    def product_warnings(self, product: Product) -> list[str]:
+        """Return human-readable review warnings for a product ('Review by
+        Exception'). Empty list means the product looks clean and complete."""
+        warnings: list[str] = []
+        anns = self.annotations_for_product(product.id)
+        if not anns:
+            return ["No annotations yet"]
+
+        title = product.title.strip()
+        if not title:
+            warnings.append("Missing product title")
+        else:
+            from .processing import ocr
+            if ocr.looks_garbled(title):
+                warnings.append("Title text looks garbled (broken font)")
+
+        roles = {a.role for a in anns}
+        if "product_image" not in roles and "technical_drawing" not in roles:
+            warnings.append("No product image or drawing")
+        elif "product_image" not in roles:
+            warnings.append("No product image")
+
+        if "spec_table" not in roles and "dimension_table" not in roles:
+            warnings.append("No tables detected")
+
+        pages = self.pages_for_product(product.id)
+        if len(pages) > 3:
+            warnings.append(f"Unusual page span ({len(pages)} pages)")
+
+        err_count = sum(1 for a in anns if (a.result or {}).get("error"))
+        warn_count = sum(1 for a in anns if (a.result or {}).get("warning"))
+        if err_count:
+            warnings.append(f"{err_count} annotation extraction error(s)")
+        if warn_count:
+            warnings.append(f"{warn_count} annotation warning(s)")
+        return warnings

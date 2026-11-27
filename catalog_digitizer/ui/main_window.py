@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QScrollArea,
@@ -36,11 +37,12 @@ from ..models import (
 )
 from ..pdfcompat import fitz
 from ..pdf_document import PdfDocument
+from ..processing.layout import detect_page_objects
 from ..processing.ocr import looks_garbled
 from ..processing.pipeline import process_product
 from ..processing.tables import extract_table
 from ..schema import ROLE_MAP, ROLES
-from .dialogs import SettingsDialog, TableImportDialog
+from .dialogs import AutoDetectDialog, SettingsDialog, TableImportDialog
 from .pdf_view import PdfView
 from .product_panel import ProductPanel
 from .review_queue import ReviewQueuePanel
@@ -179,6 +181,18 @@ class MainWindow(QMainWindow):
 
         self.act_new_product = QAction("&New Product", self)
         self.act_new_product.setShortcut(QKeySequence("Ctrl+N"))
+        self.act_auto_detect = QAction("Auto-&Detect Page", self)
+        self.act_auto_detect.setShortcut(QKeySequence("Ctrl+D"))
+        self.act_auto_detect.setToolTip(
+            "Automatically detect tables, images, drawings, and text blocks "
+            "on the current page (Ctrl+D)")
+        self.act_auto_detect_tables = QAction("Auto-Detect &Tables Only", self)
+        self.act_auto_detect_tables.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        self.act_auto_detect_batch = QAction("Auto-Detect Page &Range…", self)
+        self.act_auto_detect_batch.setShortcut(QKeySequence("Ctrl+Alt+D"))
+        self.act_auto_detect_batch.setToolTip(
+            "Automatically detect products and annotations across a page range "
+            "or the entire catalog (Ctrl+Alt+D)")
         self.act_process_current = QAction("Process Pro&duct", self)
         self.act_process_current.setShortcut(QKeySequence("Ctrl+P"))
         self.act_export_all = QAction("Process All && &Export", self)
@@ -217,6 +231,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.role_combo)
         tb.addSeparator()
         tb.addAction(self.act_new_product)
+        tb.addAction(self.act_auto_detect)
         tb.addAction(self.act_process_current)
         tb.addAction(self.act_export_all)
         tb.addSeparator()
@@ -242,6 +257,11 @@ class MainWindow(QMainWindow):
             m_file.addSeparator() if act is None else m_file.addAction(act)
         m_edit = self.menuBar().addMenu("&Edit")
         m_edit.addAction(self.act_new_product)
+        m_edit.addSeparator()
+        m_edit.addAction(self.act_auto_detect)
+        m_edit.addAction(self.act_auto_detect_tables)
+        m_edit.addAction(self.act_auto_detect_batch)
+        m_edit.addSeparator()
         m_edit.addAction(self.act_process_current)
         m_view = self.menuBar().addMenu("&View")
         for act in (self.act_prev_page, self.act_next_page, None,
@@ -257,6 +277,10 @@ class MainWindow(QMainWindow):
         self.act_settings.triggered.connect(self.open_settings)
         self.act_quit.triggered.connect(self.close)
         self.act_new_product.triggered.connect(self.create_product)
+        self.act_auto_detect.triggered.connect(lambda: self.auto_detect_page())
+        self.act_auto_detect_tables.triggered.connect(
+            lambda: self.auto_detect_page(categories={"table"}))
+        self.act_auto_detect_batch.triggered.connect(self.auto_detect_batch_dialog)
         self.act_process_current.triggered.connect(self.process_current)
         self.act_export_all.triggered.connect(self.export_all)
         self.act_prev_page.triggered.connect(lambda: self.goto_page(self.view.page - 1))
@@ -268,7 +292,9 @@ class MainWindow(QMainWindow):
 
         self.view.page_shown.connect(self._on_page_shown)
         self.view.annotation_drawn.connect(self._on_annotation_drawn)
+        self.view.annotation_moved.connect(self._on_annotation_moved)
         self.view.annotation_selected.connect(self._on_view_annotation_selected)
+        self.view.annotation_context_menu.connect(self._on_canvas_context_menu)
         self.view.delete_requested.connect(self._delete_annotations)
 
         self.thumbs.page_selected.connect(self.goto_page)
@@ -290,7 +316,9 @@ class MainWindow(QMainWindow):
     def _update_enabled(self) -> None:
         loaded = self.project is not None and self.doc is not None
         for act in (self.act_save, self.act_save_as, self.act_settings,
-                    self.act_new_product, self.act_process_current,
+                    self.act_new_product, self.act_auto_detect,
+                    self.act_auto_detect_tables, self.act_auto_detect_batch,
+                    self.act_process_current,
                     self.act_export_all, self.act_prev_page, self.act_next_page,
                     self.act_zoom_in, self.act_zoom_out, self.act_fit_width,
                     self.act_fit_page, self.act_tool_rect, self.act_tool_lasso):
@@ -497,12 +525,9 @@ class MainWindow(QMainWindow):
         self.view.refresh_annotations()
         self._set_dirty()
 
-    def _on_annotation_drawn(self, kind: str, page: int, rect: list,
-                             polygon: list) -> None:
-        pid = self._ensure_current_product()
-        if pid is None:
-            return
-        role = self.role_combo.currentData()
+    def _append_annotation(self, pid: str, kind: str, page: int, rect: list,
+                           polygon: list, role: str) -> Annotation:
+        """Append one annotation and perform instant text-layer autofill."""
         ann = Annotation(product_id=pid, page=page, kind=kind, rect=rect,
                          polygon=polygon, role=role)
         self.project.annotations.append(ann)
@@ -522,7 +547,16 @@ class MainWindow(QMainWindow):
                     product.title = " ".join(clean.splitlines()[0].split())[:200]
             if role == "description":
                 self.project.rebuild_description(product)
+        return ann
 
+    def _on_annotation_drawn(self, kind: str, page: int, rect: list,
+                             polygon: list) -> None:
+        pid = self._ensure_current_product()
+        if pid is None:
+            return
+        role = self.role_combo.currentData()
+        self._append_annotation(pid, kind, page, rect, polygon, role)
+        product = self.project.product(pid)
         self.view.refresh_annotations()
         self.queue.refresh(self.project, self.current_pid)
         self._reload_panel()
@@ -530,6 +564,229 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"Added {ROLE_MAP[role].label} to {product.display_title()} "
             f"(page {page + 1})", 4000)
+
+    def _on_annotation_moved(self, aid: str, rect: list) -> None:
+        ann = self.project.annotation(aid) if self.project else None
+        if ann is None:
+            return
+        ann.rect = list(rect)
+        ann.result = {}  # clear stale crop/table/text result
+        product = self.project.product(ann.product_id)
+        role = ROLE_MAP.get(ann.role)
+        if role and role.kind == "text" and self.doc is not None and product is not None:
+            text = self.doc.quick_text(ann.page, rect)
+            clean = "\n".join(line for line in text.splitlines()
+                              if line.strip() and not looks_garbled(line))
+            if clean:
+                ann.result = {"text": clean, "engine": "pdf-text"}
+                if ann.role == "title":
+                    product.title = " ".join(clean.splitlines()[0].split())[:200]
+            if ann.role == "description":
+                self.project.rebuild_description(product)
+        self.view.refresh_annotations()
+        self.view.select_annotation(aid)
+        self.queue.refresh(self.project, self.current_pid)
+        self._reload_panel()
+        self._set_dirty()
+        self.statusBar().showMessage(
+            f"Adjusted {role.label if role else ann.role} bounds", 3000)
+
+    def apply_detected_regions(self, page: int, regions: list,
+                               create_new_product: bool = False) -> list:
+        """Attach detected regions as annotations on `page` (UI & test entry)."""
+        if self.project is None or not regions:
+            return []
+        if create_new_product or not (self.current_pid
+                                      and self.project.product(self.current_pid)):
+            product = self.project.add_product(Product())
+            self.current_pid = product.id
+        pid = self.current_pid
+        added = [
+            self._append_annotation(pid, "rect", page, list(reg.rect), [], reg.role)
+            for reg in regions
+            if reg.role in ROLE_MAP
+        ]
+        self.view.refresh_annotations()
+        self.queue.refresh(self.project, self.current_pid)
+        self._reload_panel()
+        self._set_dirty()
+        return added
+
+    def auto_detect_page(self, categories: set[str] | None = None) -> None:
+        """Run SPARTAN-inspired layout detection on the current page and let
+        the user review/accept the proposed boxes."""
+        if self.project is None or self.doc is None:
+            return
+        page = self.view.page
+        existing = [a.rect for a in self.project.annotations_for_page(page)]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            regions = detect_page_objects(
+                self.project.pdf_path, page, doc=self.doc.doc,
+                existing_rects=existing, categories=categories,
+                skip_table_patterns=self.project.settings.get("skip_table_patterns"))
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Auto-Detect Page",
+                                f"Detection failed:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+
+        if not regions:
+            self.statusBar().showMessage(
+                f"No new objects detected on page {page + 1}.", 5000)
+            return
+
+        self.view.set_preview_regions(regions)
+        cur_prod = (self.project.product(self.current_pid)
+                    if self.current_pid else None)
+        has_prod = cur_prod is not None
+        # Smart workflow default: when flipping to a fresh catalog page that has
+        # its own Title while the active product already belongs to other
+        # page(s), default to creating a new product so pages don't pile into
+        # one product by accident.
+        default_new = not has_prod
+        if cur_prod is not None:
+            prod_pages = self.project.pages_for_product(cur_prod.id)
+            found_titles = [r for r in regions if r.role == "title"]
+            if prod_pages and page not in prod_pages and found_titles:
+                new_t = (found_titles[0].summary or "").strip().lower()
+                cur_t = cur_prod.title.strip().lower()
+                if not cur_t or new_t != cur_t:
+                    default_new = True
+
+        dlg = AutoDetectDialog(
+            regions, has_current_product=has_prod,
+            default_new_product=default_new, parent=self)
+        dlg.selection_changed.connect(self.view.set_preview_regions)
+        try:
+            accepted = dlg.exec() == AutoDetectDialog.Accepted
+        finally:
+            self.view.set_preview_regions([])
+
+        if not accepted or not dlg.selected_regions:
+            return
+
+        added = self.apply_detected_regions(
+            page, dlg.selected_regions,
+            create_new_product=dlg.create_new_product)
+        product = self.project.product(self.current_pid)
+        self.statusBar().showMessage(
+            f"Auto-detected {len(added)} annotation(s) on page {page + 1} "
+            f"for {product.display_title()}", 6000)
+
+    def auto_detect_batch_dialog(self) -> None:
+        """Auto-detect products and annotations across a page range or whole PDF."""
+        if self.project is None or self.doc is None:
+            return
+        from ..processing import batch
+        default_spec = f"1-{self.doc.page_count}"
+        spec, ok = QInputDialog.getText(
+            self,
+            "Auto-Detect Page Range",
+            "Pages to auto-digitize (e.g. '1-244' or '16-40, 74-75'):\n"
+            "Covers, TOCs, and blank dividers are skipped automatically;\n"
+            "2-page product spreads are grouped into single products.",
+            text=default_spec,
+        )
+        if not ok or not spec.strip():
+            return
+        try:
+            pages = batch.parse_page_spec(spec, self.doc.page_count)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Auto-Detect Page Range",
+                                f"Invalid page range:\n{exc}")
+            return
+        if not pages:
+            return
+
+        dlg = QProgressDialog("Scanning pages…", "Cancel", 0, len(pages), self)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        canceled = False
+
+        def _prog(i: int, total: int, msg: str) -> None:
+            nonlocal canceled
+            dlg.setMaximum(total)
+            dlg.setValue(i)
+            dlg.setLabelText(msg)
+            QApplication.processEvents()
+            if dlg.wasCanceled():
+                canceled = True
+                raise InterruptedError("Canceled by user")
+
+        try:
+            _proj, stats = batch.auto_populate_project(
+                self.project.pdf_path,
+                project=self.project,
+                pages=pages,
+                supplier=self.project.supplier,
+                progress=_prog,
+            )
+        except InterruptedError:
+            pass
+        except Exception as exc:
+            dlg.close()
+            QMessageBox.critical(self, "Auto-Detect Page Range",
+                                 f"Batch detection failed:\n{exc}")
+            return
+        finally:
+            dlg.close()
+
+        if self.project.products and not self.current_pid:
+            self.current_pid = self.project.products[0].id
+        self.view.refresh_annotations()
+        self.queue.refresh(self.project, self.current_pid)
+        self._reload_panel()
+        self._set_dirty()
+        note = " (stopped early)" if canceled else ""
+        QMessageBox.information(
+            self,
+            "Auto-Detect Finished",
+            f"Scanned {stats['pages_scanned']} page(s){note}:\n"
+            f"• {stats['products_created']} new product(s) created\n"
+            f"• {stats['annotations_created']} annotation(s) added\n"
+            f"• {stats['hero_pages_paired']} hero spread page(s) paired\n"
+            f"• {stats['pages_skipped']} non-product page(s) skipped",
+        )
+
+    def _on_canvas_context_menu(self, aid: str, global_pos) -> None:
+        """Quick right-click actions directly on an annotation on the PDF."""
+        ann = self.project.annotation(aid) if self.project else None
+        if ann is None:
+            return
+        role = ROLE_MAP.get(ann.role)
+        menu = QMenu(self)
+        role_menu = menu.addMenu("Set role")
+        role_actions = {}
+        for r in ROLES:
+            act = role_menu.addAction(r.label)
+            act.setCheckable(True)
+            act.setChecked(r.key == ann.role)
+            role_actions[act] = r.key
+
+        act_extract = act_feat = act_parts = None
+        if role and role.kind == "table":
+            menu.addSeparator()
+            act_extract = menu.addAction("Extract table now")
+            act_feat = menu.addAction("Import table → Product features…")
+            act_parts = menu.addAction("Import table → Parts…")
+        menu.addSeparator()
+        act_delete = menu.addAction("Delete annotation")
+
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen == act_delete:
+            self._delete_annotations([aid])
+        elif chosen == act_extract:
+            self._extract_table_now(aid)
+        elif chosen == act_feat:
+            self._import_table(aid, "features")
+        elif chosen == act_parts:
+            self._import_table(aid, "parts")
+        elif chosen in role_actions:
+            self._change_role(aid, role_actions[chosen])
 
     def _delete_annotations(self, ids: list) -> None:
         if self.project is None or not ids:
@@ -634,7 +891,8 @@ class MainWindow(QMainWindow):
             self._set_dirty()
             msg = f"Extracted table: {len(rows)} rows × {len(rows[0])} columns"
             if info.get("mode") == "ocr":
-                msg += f" (pure OCR via {', '.join(info['engines'])})"
+                geom = f", {info['geometry']}" if info.get("geometry") else ""
+                msg += f" (pure OCR via {', '.join(info['engines'])}{geom})"
             if info.get("suspect_cells"):
                 msg += (f"; {info['suspect_cells']} cell(s) in a broken font "
                         f"({', '.join(info.get('broken_fonts', []))}) re-read")
@@ -644,7 +902,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(msg, 8000)
             if info.get("unreadable_cells"):
                 hint = ("\n\nNo OCR engine is installed - run:\n"
-                        "pip install rapidocr-onnxruntime"
+                        "pip install rapidocr onnxruntime"
                         if info.get("ocr_missing") else
                         "\n\nTry a higher Crop/OCR DPI in Settings.")
                 QMessageBox.warning(

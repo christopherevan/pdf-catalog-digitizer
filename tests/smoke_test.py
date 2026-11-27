@@ -288,8 +288,8 @@ def main():
               f"pure-OCR ruled table content: {rows5[1] if rows5 else None}")
 
         # Pure-OCR mode on a borderless key:value list: the grid is
-        # reconstructed by clustering OCR boxes - no text-layer geometry,
-        # so double text layers can't create phantom duplicate rows.
+        # reconstructed by SPARTAN vertical whitespace projection - no
+        # text-layer geometry, so double text layers can't create phantom rows.
         rows6, info6 = tables.extract_table(pdf_path, 0, [45, 485, 330, 595],
                                             mode="ocr")
         check(rows6 is not None and len(rows6) == 4
@@ -298,6 +298,17 @@ def main():
               f"{len(rows6) if rows6 else 0}x2 grid: {rows6}")
         check(rows6[1][0].startswith("Flight") and "No" in rows6[1][1],
               f"spec list row intact: {rows6[1]}")
+
+        print("== SPARTAN page auto-detection ==")
+        from catalog_digitizer.processing import layout
+        auto_regs = layout.detect_page_objects(pdf_path, 0)
+        auto_roles = [r.role for r in auto_regs]
+        check("title" in auto_roles and "description" in auto_roles,
+              f"auto-detect found title + description: {auto_roles}")
+        check(sum(1 for r in auto_roles if r in ("spec_table", "dimension_table")) >= 2,
+              f"auto-detect found ruled + borderless tables: {auto_roles}")
+        check(any(r in ("product_image", "technical_drawing") for r in auto_roles),
+              f"auto-detect found visual object: {auto_roles}")
 
         print("== ui (offscreen) ==")
         from PySide6.QtWidgets import QApplication

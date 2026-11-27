@@ -7,7 +7,10 @@ numpy>=1.24
 # Default OCR engine (light ONNX models, no system install needed).
 # Used for scanned pages AND to recover table cells whose embedded font
 # has no ToUnicode map (the "(cid:123)" gibberish problem).
-rapidocr-onnxruntime>=1.3
+# Note: `rapidocr` is the maintained successor to `rapidocr-onnxruntime`
+# (which was capped at Python <3.13) and supports Python 3.10-3.14+.
+rapidocr>=2.0
+onnxruntime>=1.19
 # Dictionary word segmenter: repairs OCR text that lost its spaces
 # ("Standardbelt" -> "Standard belt"). Deterministic, offline, inserts
 # spaces only, so it can never alter a digit, unit or code.

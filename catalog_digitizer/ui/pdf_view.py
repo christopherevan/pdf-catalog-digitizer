@@ -24,12 +24,29 @@ MAX_RENDER_SCALE = 6.0    # sharpest raster kept in memory (~55 MB for A4)
 MIN_DRAW_PX = 6  # scene px below which a drag is ignored as a slip
 
 
+_HANDLE_CURSORS = {
+    "nw": Qt.SizeFDiagCursor,
+    "se": Qt.SizeFDiagCursor,
+    "ne": Qt.SizeBDiagCursor,
+    "sw": Qt.SizeBDiagCursor,
+    "n": Qt.SizeVerCursor,
+    "s": Qt.SizeVerCursor,
+    "w": Qt.SizeHorCursor,
+    "e": Qt.SizeHorCursor,
+    "move": Qt.SizeAllCursor,
+}
+
+
 class AnnotationItem(QGraphicsPathItem):
     def __init__(self, ann, scale: float):
         super().__init__()
         self.ann_id = ann.id
+        self.ann_kind = ann.kind
+        self._scale = scale
         role = ROLE_MAP.get(ann.role)
         color = QColor(role.color if role else "#d64fd6")
+        self._color = color
+        self._rect = QRectF()
 
         path = QPainterPath()
         if ann.kind == "lasso" and len(ann.polygon) >= 3:
@@ -38,10 +55,12 @@ class AnnotationItem(QGraphicsPathItem):
             for p in pts[1:]:
                 path.lineTo(p)
             path.closeSubpath()
+            self._rect = path.boundingRect()
         else:
             x0, y0, x1, y1 = ann.rect
-            path.addRect(QRectF(x0 * scale, y0 * scale,
-                                (x1 - x0) * scale, (y1 - y0) * scale))
+            self._rect = QRectF(x0 * scale, y0 * scale,
+                                (x1 - x0) * scale, (y1 - y0) * scale)
+            path.addRect(self._rect)
         self.setPath(path)
 
         pen = QPen(color, 2)
@@ -64,10 +83,64 @@ class AnnotationItem(QGraphicsPathItem):
         text.setBrush(QBrush(color))
         text.setPen(QPen(QColor(255, 255, 255, 200), 2))
         text.setFlag(QGraphicsItem.ItemIgnoresTransformations)
-        text.setPos(path.boundingRect().topLeft() + QPointF(3, 3))
+        text.setPos(self._rect.topLeft() + QPointF(3, 3))
+        self._caption = text
+
+    def set_rect(self, r: QRectF) -> None:
+        """Update rectangle geometry live during a drag or resize."""
+        self._rect = QRectF(r)
+        path = QPainterPath()
+        path.addRect(self._rect)
+        self.setPath(path)
+        self._caption.setPos(self._rect.topLeft() + QPointF(3, 3))
+
+    def _handle_points(self) -> dict[str, QPointF]:
+        r = self._rect
+        cx, cy = r.center().x(), r.center().y()
+        return {
+            "nw": r.topLeft(),
+            "n": QPointF(cx, r.top()),
+            "ne": r.topRight(),
+            "e": QPointF(r.right(), cy),
+            "se": r.bottomRight(),
+            "s": QPointF(cx, r.bottom()),
+            "sw": r.bottomLeft(),
+            "w": QPointF(r.left(), cy),
+        }
+
+    def hit_handle(self, scene_pos: QPointF, zoom: float) -> str | None:
+        """Return handle name ('nw'..'w'), 'move', or None for `scene_pos`."""
+        if self.ann_kind != "rect" or not self.isSelected():
+            return None
+        tol = 7.0 / max(zoom, 0.15)
+        for name, pt in self._handle_points().items():
+            if abs(scene_pos.x() - pt.x()) <= tol and abs(scene_pos.y() - pt.y()) <= tol:
+                return name
+        if self._rect.contains(scene_pos):
+            return "move"
+        return None
+
+    def boundingRect(self) -> QRectF:
+        br = super().boundingRect()
+        if self.ann_kind == "rect" and self.isSelected():
+            return br.adjusted(-16, -16, 16, 16)
+        return br
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        super().paint(painter, option, widget)
+        if self.ann_kind == "rect" and self.isSelected():
+            lod = option.levelOfDetailFromTransform(painter.worldTransform())
+            hr = 4.2 / max(lod, 0.15)
+            hpen = QPen(self._color, 1.5)
+            hpen.setCosmetic(True)
+            painter.setPen(hpen)
+            painter.setBrush(QBrush(QColor("#ffffff")))
+            for pt in self._handle_points().values():
+                painter.drawRect(QRectF(pt.x() - hr, pt.y() - hr, 2 * hr, 2 * hr))
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemSelectedHasChanged:
+            self.prepareGeometryChange()
             pen = self.pen()
             pen.setWidthF(3.5 if value else 2)
             pen.setStyle(Qt.DashLine if value else Qt.SolidLine)
@@ -75,9 +148,44 @@ class AnnotationItem(QGraphicsPathItem):
         return super().itemChange(change, value)
 
 
+class PreviewItem(QGraphicsPathItem):
+    """Non-interactive dashed overlay shown while reviewing auto-detected regions."""
+
+    def __init__(self, region, scale: float):
+        super().__init__()
+        role = ROLE_MAP.get(region.role)
+        color = QColor(role.color if role else "#d64fd6")
+        x0, y0, x1, y1 = region.rect
+        path = QPainterPath()
+        path.addRect(QRectF(x0 * scale, y0 * scale,
+                            (x1 - x0) * scale, (y1 - y0) * scale))
+        self.setPath(path)
+
+        pen = QPen(color, 2.5, Qt.DashDotLine)
+        pen.setCosmetic(True)
+        self.setPen(pen)
+        fill = QColor(color)
+        fill.setAlpha(48)
+        self.setBrush(QBrush(fill))
+        self.setZValue(15)
+
+        caption = f"Auto: {role.label if role else region.role}"
+        text = QGraphicsSimpleTextItem(caption, self)
+        font = QFont()
+        font.setPointSize(8)
+        font.setBold(True)
+        text.setFont(font)
+        text.setBrush(QBrush(color))
+        text.setPen(QPen(QColor(255, 255, 255, 220), 2))
+        text.setFlag(QGraphicsItem.ItemIgnoresTransformations)
+        text.setPos(path.boundingRect().topLeft() + QPointF(3, 3))
+
+
 class PdfView(QGraphicsView):
     annotation_drawn = Signal(str, int, list, list)  # kind, page, rect, polygon
+    annotation_moved = Signal(str, list)             # ann_id, new [x0, y0, x1, y1]
     annotation_selected = Signal(str)
+    annotation_context_menu = Signal(str, object)    # ann_id, QPoint (global)
     delete_requested = Signal(list)                  # [ann_id]
     page_shown = Signal(int)
 
@@ -97,6 +205,12 @@ class PdfView(QGraphicsView):
         self._pixmap_item = None
         self._pix_scale = RENDER_SCALE
         self._refreshing = False
+        # Live drag/resize state for selected rectangle annotations in Pan mode
+        self._edit_item: AnnotationItem | None = None
+        self._edit_mode: str | None = None
+        self._edit_orig_rect: QRectF | None = None
+        self._edit_start_pos: QPointF | None = None
+        self.setMouseTracking(True)
         # Re-render the page at the zoomed resolution shortly after the user
         # stops zooming, so deep zoom stays vector-sharp instead of blocky.
         self._rerender_timer = QTimer(self)
@@ -183,6 +297,26 @@ class PdfView(QGraphicsView):
             self._scene.addItem(AnnotationItem(ann, RENDER_SCALE))
         self._refreshing = False
 
+    def set_preview_regions(self, regions: list) -> None:
+        """Show (or clear when empty) temporary auto-detect preview overlays."""
+        for it in [i for i in self._scene.items() if isinstance(i, PreviewItem)]:
+            self._scene.removeItem(it)
+        for reg in regions or []:
+            self._scene.addItem(PreviewItem(reg, RENDER_SCALE))
+
+    def contextMenuEvent(self, event) -> None:
+        if self._drawing or self.doc is None:
+            return super().contextMenuEvent(event)
+        sp = self.mapToScene(event.pos())
+        for it in self._scene.items(sp):
+            if isinstance(it, AnnotationItem):
+                self._scene.clearSelection()
+                it.setSelected(True)
+                self.annotation_context_menu.emit(it.ann_id, event.globalPos())
+                event.accept()
+                return
+        super().contextMenuEvent(event)
+
     def select_annotation(self, ann_id: str) -> None:
         self._refreshing = True
         self._scene.clearSelection()
@@ -256,10 +390,67 @@ class PdfView(QGraphicsView):
         self._drawing = False
         self._lasso_pts = []
         self._origin = None
+        self._cancel_editing()
+
+    def _cancel_editing(self) -> None:
+        if (self._edit_item is not None and self._edit_orig_rect is not None
+                and self._edit_item.scene() is self._scene):
+            self._edit_item.set_rect(self._edit_orig_rect)
+        self._edit_item = None
+        self._edit_mode = None
+        self._edit_orig_rect = None
+        self._edit_start_pos = None
+
+    def _find_selected_handle(self, sp: QPointF) -> tuple[AnnotationItem | None, str | None]:
+        for it in self._scene.selectedItems():
+            if isinstance(it, AnnotationItem):
+                mode = it.hit_handle(sp, self._zoom)
+                if mode is not None:
+                    return it, mode
+        return None, None
+
+    def _compute_edited_rect(self, sp: QPointF) -> QRectF:
+        orig = self._edit_orig_rect
+        mode = self._edit_mode
+        page_w = self._scene.sceneRect().width()
+        page_h = self._scene.sceneRect().height()
+        x0, y0, x1, y1 = orig.left(), orig.top(), orig.right(), orig.bottom()
+
+        if mode == "move":
+            dx = sp.x() - self._edit_start_pos.x()
+            dy = sp.y() - self._edit_start_pos.y()
+            dx = max(-x0, min(dx, page_w - x1))
+            dy = max(-y0, min(dy, page_h - y1))
+            return QRectF(x0 + dx, y0 + dy, x1 - x0, y1 - y0)
+
+        sx = max(0.0, min(sp.x(), page_w))
+        sy = max(0.0, min(sp.y(), page_h))
+        if "w" in mode:
+            x0 = min(sx, x1 - MIN_DRAW_PX)
+        if "e" in mode:
+            x1 = max(sx, x0 + MIN_DRAW_PX)
+        if "n" in mode:
+            y0 = min(sy, y1 - MIN_DRAW_PX)
+        if "s" in mode:
+            y1 = max(sy, y0 + MIN_DRAW_PX)
+        return QRectF(x0, y0, x1 - x0, y1 - y0)
 
     def mousePressEvent(self, event) -> None:
-        if (self.tool == "pan" or event.button() != Qt.LeftButton
-                or self.doc is None):
+        if self.doc is None:
+            return super().mousePressEvent(event)
+        if self.tool == "pan":
+            if event.button() == Qt.LeftButton:
+                sp = self.mapToScene(event.position().toPoint())
+                it, mode = self._find_selected_handle(sp)
+                if it is not None and mode is not None:
+                    self._edit_item = it
+                    self._edit_mode = mode
+                    self._edit_orig_rect = QRectF(it._rect)
+                    self._edit_start_pos = sp
+                    event.accept()
+                    return
+            return super().mousePressEvent(event)
+        if event.button() != Qt.LeftButton:
             return super().mousePressEvent(event)
         sp = self.mapToScene(event.position().toPoint())
         self._drawing = True
@@ -273,7 +464,17 @@ class PdfView(QGraphicsView):
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
+        if self._edit_item is not None:
+            sp = self.mapToScene(event.position().toPoint())
+            self._edit_item.set_rect(self._compute_edited_rect(sp))
+            event.accept()
+            return
         if not self._drawing:
+            if self.tool == "pan" and self.doc is not None:
+                sp = self.mapToScene(event.position().toPoint())
+                _it, mode = self._find_selected_handle(sp)
+                cursor = _HANDLE_CURSORS.get(mode, Qt.OpenHandCursor)
+                self.viewport().setCursor(cursor)
             return super().mouseMoveEvent(event)
         sp = self.mapToScene(event.position().toPoint())
         if self.tool == "rect":
@@ -289,6 +490,29 @@ class PdfView(QGraphicsView):
         event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._edit_item is not None:
+            if event.button() == Qt.RightButton:
+                self._cancel_editing()
+                event.accept()
+                return
+            if event.button() == Qt.LeftButton:
+                it = self._edit_item
+                orig = self._edit_orig_rect
+                final = QRectF(it._rect)
+                self._edit_item = None
+                self._edit_mode = None
+                self._edit_orig_rect = None
+                self._edit_start_pos = None
+                if (abs(final.left() - orig.left()) > 0.5
+                        or abs(final.top() - orig.top()) > 0.5
+                        or abs(final.right() - orig.right()) > 0.5
+                        or abs(final.bottom() - orig.bottom()) > 0.5):
+                    page_w = self._scene.sceneRect().width()
+                    page_h = self._scene.sceneRect().height()
+                    rect = self._to_pdf_rect(final, page_w, page_h)
+                    self.annotation_moved.emit(it.ann_id, rect)
+                event.accept()
+                return
         if not self._drawing or event.button() != Qt.LeftButton:
             if self._drawing and event.button() == Qt.RightButton:
                 self._cancel_drawing()
@@ -337,8 +561,13 @@ class PdfView(QGraphicsView):
                 self.delete_requested.emit(ids)
                 event.accept()
                 return
-        if event.key() == Qt.Key_Escape and self._drawing:
-            self._cancel_drawing()
-            event.accept()
-            return
+        if event.key() == Qt.Key_Escape:
+            if self._edit_item is not None:
+                self._cancel_editing()
+                event.accept()
+                return
+            if self._drawing:
+                self._cancel_drawing()
+                event.accept()
+                return
         super().keyPressEvent(event)

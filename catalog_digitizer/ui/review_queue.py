@@ -53,6 +53,7 @@ class ReviewQueuePanel(QWidget):
         top = QHBoxLayout()
         self.filter_combo = QComboBox()
         self.filter_combo.addItem("All statuses", "")
+        self.filter_combo.addItem("⚠ Needs review", "__warnings__")
         for s in STATUSES:
             self.filter_combo.addItem(s.capitalize(), s)
         self.filter_combo.currentIndexChanged.connect(lambda _i: self._refilter())
@@ -94,25 +95,44 @@ class ReviewQueuePanel(QWidget):
         self._refreshing = True
         self.tree.clear()
         wanted = self.filter_combo.currentData() or ""
-        total = complete = 0
+        total = complete = flagged = 0
         if project is not None:
             for p in project.products:
                 total += 1
+                warns = ([] if p.status == STATUS_COMPLETE
+                         else project.product_warnings(p))
                 if p.status == STATUS_COMPLETE:
                     complete += 1
-                if wanted and p.status != wanted:
+                if warns:
+                    flagged += 1
+                if wanted == "__warnings__":
+                    if not warns:
+                        continue
+                elif wanted and p.status != wanted:
                     continue
                 anns = project.annotations_for_product(p.id)
                 pages = ", ".join(str(pg + 1) for pg in project.pages_for_product(p.id))
-                item = QTreeWidgetItem([p.display_title(), p.status,
+                title = f"⚠ {p.display_title()}" if warns else p.display_title()
+                status_txt = f"{p.status} ({len(warns)}!)" if warns else p.status
+                item = QTreeWidgetItem([title, status_txt,
                                         str(len(anns)), pages])
                 item.setData(0, Qt.UserRole, p.id)
-                item.setForeground(1, QBrush(QColor(STATUS_COLORS.get(p.status, "#000"))))
+                if warns:
+                    tip = "Needs review:\n• " + "\n• ".join(warns)
+                    for col in range(4):
+                        item.setToolTip(col, tip)
+                    item.setForeground(0, QBrush(QColor("#c86a00")))
+                    item.setForeground(1, QBrush(QColor("#c86a00")))
+                else:
+                    item.setForeground(1, QBrush(QColor(STATUS_COLORS.get(p.status, "#000"))))
                 self.tree.addTopLevelItem(item)
                 if p.id == current_pid:
                     item.setSelected(True)
                     self.tree.setCurrentItem(item)
-        self.summary.setText(f"{complete} / {total} complete")
+        if flagged:
+            self.summary.setText(f"{complete}/{total} done · {flagged} flagged")
+        else:
+            self.summary.setText(f"{complete} / {total} complete")
         self._refreshing = False
 
     def _refilter(self) -> None:

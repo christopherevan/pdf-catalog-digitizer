@@ -19,6 +19,7 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
 python main.py                # or: python main.py catalog.pdf
+python main.py catalog.pdf --auto --process   # full headless auto-digitize + export
 ```
 
 The PDF's own text layer is always tried first, which covers digitally
@@ -34,12 +35,17 @@ pip install pytesseract               # needs the Tesseract binary on PATH
 ### Extraction modes (Settings)
 
 - **Pure OCR** *(default)* — tables and text are read from the rendered
-  page pixels in a single OCR pass per region. Vector ruling lines still
-  provide table geometry when present; borderless key:value lists are
-  reconstructed by clustering the OCR line boxes. Immune to every
-  text-layer pathology: broken fonts, silently dropped characters, and
-  phantom duplicate rows caused by double text layers. This is the right
-  mode for messy supplier catalogs.
+  page pixels in a single OCR pass per region. Table geometry uses a
+  3-tier SPARTAN-inspired cascade: PDF vector ruling lines first, then
+  OpenCV morphological grid / horizontal-rule / shaded-band detection
+  (unlocking scanned and rasterized tables), and finally vertical
+  whitespace projection (alignment-agnostic column detection for
+  borderless and right-aligned numeric tables). Dark-background header
+  cells (e.g. white-on-red bars) that whole-table OCR misses are
+  individually inverted and re-read. Immune to every text-layer
+  pathology: broken fonts, silently dropped characters, and phantom
+  duplicate rows caused by double text layers. This is the right mode
+  for messy supplier catalogs.
 - **Hybrid** — byte-exact text layer wherever fonts are healthy, with
   font-forensics-driven OCR recovery only for broken cells/lines. Best
   fidelity on cleanly produced PDFs.
@@ -210,36 +216,52 @@ session — slower, but it works. Update your GPU driver to restore GPU speed.
    navigation (`PgUp`/`PgDn`).
 2. **Create a product** (`Ctrl+N`) — or just start drawing; a product is
    created on the fly. Products live in the **Review Queue** dock.
-3. **Annotate** — pick a *role* in the toolbar (Product Image, Technical
-   Drawing, Specification Table, Dimension Table, Title, Description, Feature
-   List, Certifications), then:
+3. **Annotate (automatic or manual)** — hit **Auto-Detect Page** (`Ctrl+D`),
+   **Edit → Auto-Detect Tables Only** (`Ctrl+Shift+D`), or **Edit →
+   Auto-Detect Page Range…** (`Ctrl+Alt+D` — scans a page range or the
+   entire catalog, skips covers/TOCs/engineering guides, and pairs 2-page
+   Hero + Datasheet spreads into single products). Review/toggle the live dashed
+   preview overlays, adjust any role, and click **Add Selected** (with
+   one-click *Create new product* support). Right-click any annotation
+   directly on the PDF canvas to change its role, extract/import a table,
+   or delete it. You can also draw manually at any time — pick a *role* in
+   the toolbar, then:
    - `R` — rectangle selection (tables, text blocks, straight crops)
    - `L` — freehand lasso (circle a product photo like on paper; everything
      outside the outline is whitened)
    Each annotation becomes an **asset of the current product**. A product can
    span any number of pages — just keep annotating on other pages.
-   Drawing a *Title* or *Description* annotation instantly autofills the
-   product form from the PDF text layer (garbled lines filtered out).
+   Drawing (or auto-detecting) a *Title* or *Description* annotation instantly
+   autofills the product form from the PDF text layer (garbled lines filtered
+   out).
    The **description field is derived**: all Description annotations are
    concatenated in reading order (page, top-to-bottom), and processing
    refreshes it with the final OCR text — so to change the description,
    add/remove Description annotations rather than editing the field while
    annotations exist.
-4. **Map tables to the database** — right-click a table asset:
-   - *Extract table now* — preview what pdfplumber found
+4. **Map tables to the database** — right-click a table asset (in the asset
+   list or directly on the PDF canvas):
+   - *Extract table now* — preview what the table engine found
    - *Import table → Product features* — name/value specs shared by every
      part (`catalog_features` + `catalog_product_features`)
    - *Import table → Parts* — per-SKU variants (`catalog_parts` +
      `catalog_attribute_groups` + `catalog_part_attributes`). Use
      **Transpose** for the common layout where attributes are rows and
-     variants (PP / POM…) are columns.
+     variants (PP / POM…) are columns, and **Merge multi-row header**
+     (auto-detected) for grouped parent/unit headers like `Strength` /
+     `N/mm` + `lb/ft`.
 5. **Process** (`Ctrl+P` current product, `Ctrl+E` everything) — crops at
    300 DPI, applies the lasso mask, trims white borders, resizes onto a
    uniform canvas, saves PNG/JPEG, extracts tables to CSV, writes OCR text,
    and generates `metadata.json` per product.
-6. **Review & sign off** — the Review Queue tracks every product through
-   `pending → annotated → processed → complete`. When you're satisfied with
-   a product's output, hit **Mark Complete**.
+6. **Review & sign off (Review by Exception)** — the Review Queue tracks
+   every product through `pending → annotated → processed → complete`,
+   automatically flagging incomplete or suspect products (missing title,
+   garbled title font, missing photo/tables, extraction errors, unusual page
+   span) with an amber `⚠` badge and tooltip. Pick **⚠ Needs review** in the
+   queue filter to inspect only flagged items, adjust any rectangle directly
+   by dragging its 8 resize handles or body in Pan mode (`P`), and hit
+   **Mark Complete** to sign off.
 7. **Save the project** (`Ctrl+S`, `*.catproj.json`) any time and resume later.
 
 ## Export layout
@@ -278,25 +300,30 @@ branches: **Specification Table** → product-level features, **Dimension
 Table** → per-SKU part attributes. Every `metadata.json` embeds a
 `db_mapping` block documenting this for the importer.
 
-## Settings (File → Settings)
+## Settings & Supplier Profiles (File → Settings)
 
 Supplier name (scopes exports), export folder, crop/OCR DPI, output image
 max size + uniform-square padding, PNG/JPEG, white-trim threshold and margin,
-OCR engine preference (`auto` = text layer → PaddleOCR → RapidOCR →
-Tesseract; `text-only` disables OCR entirely).
+**auto corner-logo removal** on rectangular product photos, OCR engine
+preference (`auto` = text layer → PaddleOCR → RapidOCR → Tesseract;
+`text-only` disables OCR entirely), and reusable **Supplier Profiles**
+(`Import / Export Supplier Profile…` + CLI `--profile <file.profile.json>`)
+storing per-supplier `protected_words`, `skip_page_patterns`, and
+`skip_table_patterns`.
 
 ## Verify the install
 
 ```bash
 python tests/smoke_test.py
+python tests/test_spartan.py
 ```
 
-Generates a synthetic catalog page, runs the full annotate → process →
-export pipeline plus an offscreen UI boot, and checks the output.
+Generates synthetic catalog pages, runs the full annotate → process →
+export pipeline, SPARTAN table/layout heuristics, interactive handle math,
+review-by-exception filters, and an offscreen UI boot.
 
 ## Current limitations
 
-- Annotations can't be resized after drawing — delete (`Del`) and redraw.
-- Table extraction quality depends on the PDF's ruling lines; borderless
-  tables use text-alignment detection, which can need a tighter selection.
+- Freehand lasso polygons can't be vertex-edited after drawing (rectangles
+  can be resized via their 8 handles or dragged to move in Pan mode).
 - One PDF per project (open several instances for parallel catalogs).

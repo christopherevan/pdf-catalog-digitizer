@@ -1,5 +1,5 @@
 {
-    "feature_map" : {
+    "feature_map": {
         "2001": "Pitch",
         "2002": "Belt Surface",
         "2003": "Minimum Width",
@@ -13,7 +13,7 @@
         "20011": "Min. Nosebar Diameter",
         "20012": "Belt Thickness",
         "20013": "Ball Material",
-        "20014": "Belt Surfac",
+        "20014": "Belt Surface",
         "20015": "Curve",
         "20016": "Application",
         "20017": "Collapse Factor",
