@@ -36,7 +36,7 @@ pip install pytesseract               # needs the Tesseract binary on PATH
 
 - **Pure OCR** *(default)* — tables and text are read from the rendered
   page pixels in a single OCR pass per region. Table geometry uses a
-  3-tier SPARTAN-inspired cascade: PDF vector ruling lines first, then
+  3-tier [SPARTAN](#references)-inspired cascade: PDF vector ruling lines first, then
   OpenCV morphological grid / horizontal-rule / shaded-band detection
   (unlocking scanned and rasterized tables), and finally vertical
   whitespace projection (alignment-agnostic column detection for
@@ -327,3 +327,14 @@ review-by-exception filters, and an offscreen UI boot.
 - Freehand lasso polygons can't be vertex-edited after drawing (rectangles
   can be resized via their 8 handles or dragged to move in Pan mode).
 - One PDF per project (open several instances for parallel catalogs).
+
+## References
+
+The table detection/extraction cascade (OpenCV morphological grid & shaded-band
+detection, 1D vertical whitespace column projection, and multi-row header
+flattening) and automated page object heuristics are inspired by:
+
+- Nandurbarkar, S., Chaudhari, A. Y., & Mulla, R. (2026). *SPARTAN: automated
+  table detection and extraction from documents using advanced OpenCV
+  heuristics and OCR techniques*. **Scientific Reports** (Springer Nature).
+  [https://doi.org/10.1038/s41598-026-44325-7](https://doi.org/10.1038/s41598-026-44325-7)
